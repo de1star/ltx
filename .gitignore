@@ -25,6 +25,8 @@ tmp
 *.pt
 *.safetensors
 *.sft
+*.model
+ltx_deps/
 
 # Media files
 *.gif

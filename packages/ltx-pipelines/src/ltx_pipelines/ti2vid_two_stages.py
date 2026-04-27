@@ -1,5 +1,7 @@
 import logging
+import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 import torch
 
@@ -36,6 +38,37 @@ from ltx_pipelines.utils.helpers import (
 )
 from ltx_pipelines.utils.media_io import encode_video
 from ltx_pipelines.utils.types import ModalitySpec
+
+
+@dataclass
+class VideoDecodeTiming:
+    elapsed_s: float = 0.0
+    chunks: int = 0
+    frames: int = 0
+
+
+def _synchronize_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _timed_video_iterator(
+    video: Iterator[torch.Tensor],
+    device: torch.device,
+    timing: VideoDecodeTiming,
+) -> Iterator[torch.Tensor]:
+    while True:
+        _synchronize_device(device)
+        start = time.perf_counter()
+        try:
+            chunk = next(video)
+        except StopIteration:
+            return
+        _synchronize_device(device)
+        timing.elapsed_s += time.perf_counter() - start
+        timing.chunks += 1
+        timing.frames += int(chunk.shape[0])
+        yield chunk
 
 
 class TI2VidTwoStagesPipeline:
@@ -207,7 +240,13 @@ class TI2VidTwoStagesPipeline:
         )
 
         decoded_video = self.video_decoder(video_state.latent, tiling_config, generator)
+
+        _synchronize_device(self.device)
+        audio_decode_start = time.perf_counter()
         decoded_audio = self.audio_decoder(audio_state.latent)
+        _synchronize_device(self.device)
+        audio_decode_elapsed = time.perf_counter() - audio_decode_start
+        print(f"Audio decoder elapsed: {audio_decode_elapsed:.3f}s")
         return decoded_video, decoded_audio
 
 
@@ -227,7 +266,8 @@ def main() -> None:
         quantization=args.quantization,
         torch_compile=args.compile,
     )
-    tiling_config = TilingConfig.default()
+    default_tiling_config = TilingConfig.default()
+    tiling_config = TilingConfig(spatial_config=None, temporal_config=default_tiling_config.temporal_config)
     video_chunks_number = get_video_chunks_number(args.num_frames, tiling_config)
     video, audio = pipeline(
         prompt=args.prompt,
@@ -259,13 +299,19 @@ def main() -> None:
         streaming_prefetch_count=args.streaming_prefetch_count,
         max_batch_size=args.max_batch_size,
     )
+    video_decode_timing = VideoDecodeTiming()
+    timed_video = _timed_video_iterator(video, pipeline.device, video_decode_timing)
 
     encode_video(
-        video=video,
+        video=timed_video,
         fps=args.frame_rate,
         audio=audio,
         output_path=args.output_path,
         video_chunks_number=video_chunks_number,
+    )
+    print(
+        f"Video decoder elapsed: {video_decode_timing.elapsed_s:.3f}s "
+        f"({video_decode_timing.chunks} chunks, {video_decode_timing.frames} frames)"
     )
 
 

@@ -7,6 +7,11 @@ from ltx_core.model.common.normalization import PixelNorm
 from ltx_core.model.transformer.timestep_embedding import PixArtAlphaCombinedTimestepSizeEmbeddings
 from ltx_core.model.video_vae.convolution import make_conv_nd, make_linear_nd
 from ltx_core.model.video_vae.enums import NormLayerType, PaddingModeType
+from ltx_core.model.video_vae.runtime_domain_parallel import (
+    get_runtime_domain_parallel,
+    get_runtime_params,
+)
+from ltx_core.model.video_vae.spatial_domain_parallel import distributed_group_norm_hw
 
 
 class ResnetBlock3D(nn.Module):
@@ -127,8 +132,30 @@ class ResnetBlock3D(nn.Module):
     ) -> torch.Tensor:
         hidden_states = input_tensor
         batch_size = hidden_states.shape[0]
+        runtime_domain_parallel = get_runtime_domain_parallel()
+        global_h, global_w, h_splits, w_splits = get_runtime_params()
+        dp_active = (
+            runtime_domain_parallel is not None
+            and global_h is not None
+            and global_w is not None
+            and h_splits is not None
+            and w_splits is not None
+        )
 
-        hidden_states = self.norm1(hidden_states)
+        if dp_active and self.inject_noise:
+            raise NotImplementedError("Spatial domain parallelism does not support ResnetBlock3D.inject_noise yet.")
+
+        if dp_active and isinstance(self.norm1, nn.GroupNorm):
+            hidden_states = distributed_group_norm_hw(
+                hidden_states,
+                self.norm1,
+                runtime_domain_parallel,
+                global_t=hidden_states.shape[2],
+                global_h=global_h,
+                global_w=global_w,
+            )
+        else:
+            hidden_states = self.norm1(hidden_states)
         if self.timestep_conditioning:
             if timestep is None:
                 raise ValueError("'timestep' parameter must be provided when 'timestep_conditioning' is True")
@@ -157,7 +184,17 @@ class ResnetBlock3D(nn.Module):
                 generator=generator,
             )
 
-        hidden_states = self.norm2(hidden_states)
+        if dp_active and isinstance(self.norm2, nn.GroupNorm):
+            hidden_states = distributed_group_norm_hw(
+                hidden_states,
+                self.norm2,
+                runtime_domain_parallel,
+                global_t=hidden_states.shape[2],
+                global_h=global_h,
+                global_w=global_w,
+            )
+        else:
+            hidden_states = self.norm2(hidden_states)
 
         if self.timestep_conditioning:
             hidden_states = hidden_states * (1 + scale2) + shift2
@@ -175,7 +212,17 @@ class ResnetBlock3D(nn.Module):
                 generator=generator,
             )
 
-        input_tensor = self.norm3(input_tensor)
+        if dp_active and isinstance(self.norm3, nn.GroupNorm):
+            input_tensor = distributed_group_norm_hw(
+                input_tensor,
+                self.norm3,
+                runtime_domain_parallel,
+                global_t=input_tensor.shape[2],
+                global_h=global_h,
+                global_w=global_w,
+            )
+        else:
+            input_tensor = self.norm3(input_tensor)
 
         batch_size = input_tensor.shape[0]
 
