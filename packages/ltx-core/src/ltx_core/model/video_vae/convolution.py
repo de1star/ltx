@@ -6,6 +6,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from ltx_core.model.video_vae.enums import PaddingModeType
+from ltx_core.model.video_vae.runtime_domain_parallel import (
+    get_runtime_domain_parallel,
+    get_runtime_params,
+)
+from ltx_core.model.video_vae.spatial_domain_parallel import distributed_causal_conv3d_hw
 
 
 def make_conv_nd(  # noqa: PLR0913
@@ -279,15 +284,15 @@ class CausalConv3d(nn.Module):
 
         self.in_channels = in_channels
         self.out_channels = out_channels
+        self.pad_mode = spatial_padding_mode.value
 
         kernel_size = (kernel_size, kernel_size, kernel_size)
         self.time_kernel_size = kernel_size[0]
 
         dilation = (dilation, 1, 1)
 
-        height_pad = kernel_size[1] // 2
-        width_pad = kernel_size[2] // 2
-        padding = (0, height_pad, width_pad)
+        self.spatial_pad_h = kernel_size[1] // 2
+        self.spatial_pad_w = kernel_size[2] // 2
 
         self.conv = nn.Conv3d(
             in_channels,
@@ -295,22 +300,51 @@ class CausalConv3d(nn.Module):
             kernel_size,
             stride=stride,
             dilation=dilation,
-            padding=padding,
-            padding_mode=spatial_padding_mode.value,
+            padding=0,
             groups=groups,
             bias=bias,
         )
 
-    def forward(self, x: torch.Tensor, causal: bool = True) -> torch.Tensor:
+    def _apply_temporal_padding(self, x: torch.Tensor, *, causal: bool) -> torch.Tensor:
         if causal:
             first_frame_pad = x[:, :, :1, :, :].repeat((1, 1, self.time_kernel_size - 1, 1, 1))
-            x = torch.concatenate((first_frame_pad, x), dim=2)
+            return torch.concatenate((first_frame_pad, x), dim=2)
+
+        pad = (self.time_kernel_size - 1) // 2
+        first_frame_pad = x[:, :, :1, :, :].repeat((1, 1, pad, 1, 1))
+        last_frame_pad = x[:, :, -1:, :, :].repeat((1, 1, pad, 1, 1))
+        return torch.concatenate((first_frame_pad, x, last_frame_pad), dim=2)
+
+    def _apply_spatial_padding(self, x: torch.Tensor) -> torch.Tensor:
+        if self.spatial_pad_h == 0 and self.spatial_pad_w == 0:
+            return x
+
+        b, _, t, _, _ = x.shape
+        x2d = rearrange(x, "b c t h w -> (b t) c h w")
+        mode = "constant" if self.pad_mode == PaddingModeType.ZEROS.value else self.pad_mode
+        pad = (self.spatial_pad_w, self.spatial_pad_w, self.spatial_pad_h, self.spatial_pad_h)
+        if mode == "constant":
+            x2d = F.pad(x2d, pad, mode=mode, value=0.0)
         else:
-            first_frame_pad = x[:, :, :1, :, :].repeat((1, 1, (self.time_kernel_size - 1) // 2, 1, 1))
-            last_frame_pad = x[:, :, -1:, :, :].repeat((1, 1, (self.time_kernel_size - 1) // 2, 1, 1))
-            x = torch.concatenate((first_frame_pad, x, last_frame_pad), dim=2)
-        x = self.conv(x)
-        return x
+            x2d = F.pad(x2d, pad, mode=mode)
+        return rearrange(x2d, "(b t) c h w -> b c t h w", b=b, t=t)
+
+    def forward(self, x: torch.Tensor, causal: bool = True) -> torch.Tensor:
+        runtime_domain_parallel = get_runtime_domain_parallel()
+        global_h, global_w, h_splits, w_splits = get_runtime_params()
+        dp_active = (
+            runtime_domain_parallel is not None
+            and global_h is not None
+            and global_w is not None
+            and h_splits is not None
+            and w_splits is not None
+        )
+        if dp_active:
+            return distributed_causal_conv3d_hw(x, self, runtime_domain_parallel, causal=causal)
+
+        x = self._apply_temporal_padding(x, causal=causal)
+        x = self._apply_spatial_padding(x)
+        return self.conv(x)
 
     @property
     def weight(self) -> torch.Tensor:
