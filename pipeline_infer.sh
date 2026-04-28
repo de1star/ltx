@@ -1,18 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}" && pwd)"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 
-export PYTHONPATH=/nfs/xinchi/LTX-2/packages/ltx-core/src:/nfs/xinchi/LTX-2/packages/ltx-pipelines/src:${PYTHONPATH}
+export PYTHONPATH=/nfs/xinchi/LTX-2/packages/ltx-core/src:/nfs/xinchi/LTX-2/packages/ltx-pipelines/src:${PYTHONPATH:-}
 
-python -c "import ltx_pipelines.ti2vid_two_stages as m; print(m.__file__)"
+PIPELINE="one_stage" # one_stage, two_stages, two_stages_hq
+OUTPUT_PATH="outputs/output_${TIMESTAMP}.mp4"
+PROMPT="An artist sits in a room, gazing out the window while painting."
+DISTILLED_LORA="/nfs/xinchi/LTX-2/ltx_deps/ltx_models/ltx-2.3-22b-distilled-lora-384.safetensors"
+SPATIAL_UPSAMPLER_PATH="/nfs/xinchi/LTX-2/ltx_deps/ltx_models/ltx-2.3-spatial-upscaler-x2-1.1.safetensors"
+EXTRA_ARGS=()
 
-echo "Running pipeline in ${REPO_ROOT}"
+usage() {
+    echo "Usage: $0 [--pipeline one_stage|two_stages|two_stages_hq] [extra pipeline args...]"
+}
 
-# Run a pipeline (example: two-stage text-to-video)
-python -m ltx_pipelines.ti2vid_two_stages \
-    --checkpoint-path /nfs/xinchi/LTX-2/ltx_deps/ltx_models/ltx-2.3-22b-dev.safetensors \
-    --distilled-lora /nfs/xinchi/LTX-2/ltx_deps/ltx_models/ltx-2.3-22b-distilled-lora-384.safetensors 0.8 \
-    --spatial-upsampler-path /nfs/xinchi/LTX-2/ltx_deps/ltx_models/ltx-2.3-spatial-upscaler-x2-1.1.safetensors \
-    --gemma-root /nfs/xinchi/LTX-2/ltx_deps/gemma \
-    --prompt "An artist sits in a room, gazing out the window while painting." \
-    --output-path outputs/output_${TIMESTAMP}.mp4
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --pipeline)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --pipeline requires one of: one_stage, two_stages, two_stages_hq" >&2
+                usage >&2
+                exit 1
+            fi
+            PIPELINE="$2"
+            shift 2
+            ;;
+        --pipeline=*)
+            PIPELINE="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+COMMON_ARGS=(
+    --checkpoint-path /nfs/xinchi/LTX-2/ltx_deps/ltx_models/ltx-2.3-22b-dev.safetensors
+    --gemma-root /nfs/xinchi/LTX-2/ltx_deps/gemma
+    --prompt "${PROMPT}"
+    --output-path "${OUTPUT_PATH}"
+)
+
+case "${PIPELINE}" in
+    one_stage)
+        MODULE="ltx_pipelines.ti2vid_one_stage"
+        PIPELINE_ARGS=("${COMMON_ARGS[@]}")
+        ;;
+    two_stages)
+        MODULE="ltx_pipelines.ti2vid_two_stages"
+        PIPELINE_ARGS=(
+            "${COMMON_ARGS[@]}"
+            --distilled-lora "${DISTILLED_LORA}" 0.8
+            --spatial-upsampler-path "${SPATIAL_UPSAMPLER_PATH}"
+        )
+        ;;
+    two_stages_hq)
+        MODULE="ltx_pipelines.ti2vid_two_stages_hq"
+        PIPELINE_ARGS=(
+            "${COMMON_ARGS[@]}"
+            --distilled-lora "${DISTILLED_LORA}" 0.8
+            --spatial-upsampler-path "${SPATIAL_UPSAMPLER_PATH}"
+        )
+        ;;
+    *)
+        echo "Error: unknown pipeline '${PIPELINE}'" >&2
+        usage >&2
+        exit 1
+        ;;
+esac
+
+python -c "import importlib; m = importlib.import_module('${MODULE}'); print(m.__file__)"
+
+echo "Running ${PIPELINE} pipeline in ${REPO_ROOT}"
+
+python -m "${MODULE}" "${PIPELINE_ARGS[@]}" "${EXTRA_ARGS[@]}"
+
+echo "Saving output to ${OUTPUT_PATH}"
