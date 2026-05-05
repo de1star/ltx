@@ -41,9 +41,12 @@ COPY . /workspace
 # for inference (notably ltx-core and ltx-pipelines) are available inside the
 # image without pulling in repo-level dev tooling.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev
+    uv sync --frozen --no-dev && \
+    uv pip install --python /workspace/.venv/bin/python pip && \
+    uv pip install --python /workspace/.venv/bin/python -r /workspace/dockers/req.txt
 
-ENV PATH="/workspace/.venv/bin:${PATH}"
+ENV VIRTUAL_ENV=/workspace/.venv
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
 RUN mkdir -p /models /outputs "${HF_HOME}"
 

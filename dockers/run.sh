@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-IMAGE_NAME="${IMAGE_NAME:-ltx2-inference:latest}"
+IMAGE_NAME="${IMAGE_NAME:-ltx2-inference:v0.1}"
 CONTAINER_NAME="${CONTAINER_NAME:-ltx2-inference}"
 MODELS_DIR="${MODELS_DIR:-${REPO_ROOT}/ltx_models}"
 OUTPUTS_DIR="${OUTPUTS_DIR:-${REPO_ROOT}/outputs}"
@@ -22,6 +22,10 @@ sudo docker run -d \
     --shm-size=16g \
     --ulimit memlock=-1 \
     --ulimit stack=67108864 \
+    -p 8081:8081 \
+    -p 8083:8083 \
+    -p 8085:8085 \
+    -p 8087:8087 \
     -e PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}" \
     -e HF_HOME="${HF_HOME:-/workspace/.cache/huggingface}" \
     -e NVIDIA_VISIBLE_DEVICES=all \
