@@ -29,7 +29,8 @@ sudo docker run -d \
     -e PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-expandable_segments:True}" \
     -e HF_HOME="${HF_HOME:-/workspace/.cache/huggingface}" \
     -e NVIDIA_VISIBLE_DEVICES=all \
-    -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
+    -v "/home:/home" \
     -v "/nfs:/nfs" \
     -v "${MODELS_DIR}:/ltx_models" \
     -v "${OUTPUTS_DIR}:/outputs" \

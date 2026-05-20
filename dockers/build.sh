@@ -6,5 +6,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 DOCKER_BUILDKIT=1 docker build \
     -t ltx2-inference:latest \
+    -t ltx2-inference:v0.2 \
     -f "${SCRIPT_DIR}/Dockerfile" \
     "${REPO_ROOT}"

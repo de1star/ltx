@@ -8,3 +8,4 @@ fastapi
 httpx
 prometheus_client
 uvicorn[standard]
+openimageio
