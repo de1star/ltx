@@ -5,13 +5,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}" && pwd)"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 
-export PYTHONPATH=/nfs/xinchi/LTX-2/packages/ltx-core/src:/nfs/xinchi/LTX-2/packages/ltx-pipelines/src:${PYTHONPATH:-}
+export PYTHONPATH="${REPO_ROOT}/packages/ltx-core/src:${REPO_ROOT}/packages/ltx-pipelines/src:${PYTHONPATH:-}"
 
 PIPELINE="one_stage" # one_stage, two_stages, two_stages_hq
-OUTPUT_PATH="outputs/output_${TIMESTAMP}.mp4"
+OUTPUT_DIR="${REPO_ROOT}/outputs"
+mkdir -p "${OUTPUT_DIR}"
+OUTPUT_PATH="${OUTPUT_DIR}/output_${TIMESTAMP}.mp4"
 PROMPT="An artist sits in a room, gazing out the window while painting."
-DISTILLED_LORA="/nfs/xinchi/LTX-2/ltx_deps/ltx_models/ltx-2.3-22b-distilled-lora-384.safetensors"
-SPATIAL_UPSAMPLER_PATH="/nfs/xinchi/LTX-2/ltx_deps/ltx_models/ltx-2.3-spatial-upscaler-x2-1.1.safetensors"
+DISTILLED_LORA="/mnt/data04/144632/infer_admin@videorebirth.com/model_serving_ckpts/ltx_deps/ltx_models/ltx-2.3-22b-distilled-lora-384.safetensors"
+SPATIAL_UPSAMPLER_PATH="/mnt/data04/144632/infer_admin@videorebirth.com/model_serving_ckpts/ltx_deps/ltx_models/ltx-2.3-spatial-upscaler-x2-1.1.safetensors"
 EXTRA_ARGS=()
 
 usage() {
@@ -45,8 +47,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 COMMON_ARGS=(
-    --checkpoint-path /nfs/xinchi/LTX-2/ltx_deps/ltx_models/ltx-2.3-22b-dev.safetensors
-    --gemma-root /nfs/xinchi/LTX-2/ltx_deps/gemma
+    --checkpoint-path /mnt/data04/144632/infer_admin@videorebirth.com/model_serving_ckpts/ltx_deps/ltx_models/ltx-2.3-22b-dev.safetensors
+    --gemma-root /mnt/data04/144632/infer_admin@videorebirth.com/model_serving_ckpts/ltx_deps/gemma-3-12b-it-qat-q4_0-unquantized
     --prompt "${PROMPT}"
     --output-path "${OUTPUT_PATH}"
 )

@@ -632,7 +632,7 @@ class VideoDecoder:
         dtype: torch.dtype,
         device: torch.device,
         registry: Registry | None = None,
-        memory_efficient: bool = True,
+        memory_efficient: bool = False,
         decoder_builder: BuilderProtocol | None = None,
     ) -> None:
         self._checkpoint_path = checkpoint_path
