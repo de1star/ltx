@@ -20,6 +20,7 @@ from ltx_core.model.transformer.sequence_parallel import (
     sequence_parallel_attention_mask,
     sequence_to_head_parallel,
 )
+from ltx_core.timing import timing_context
 
 logger = logging.getLogger(__name__)
 
@@ -532,52 +533,63 @@ class Attention(torch.nn.Module):
         context_sequence_parallel = is_self_attention if context_sequence_parallel is None else context_sequence_parallel
         use_attention = not all_perturbed
 
-        v = self.to_v(context)
+        with timing_context("attention.to_v"):
+            v = self.to_v(context)
 
         if not use_attention:
             out = v
         else:
-            q = self.to_q(x)
-            k = self.to_k(context)
-            q, k = self.preattention_function(q, k, self, mask, pe, k_pe)
+            with timing_context("attention.to_qk"):
+                q = self.to_q(x)
+                k = self.to_k(context)
+            with timing_context("attention.preattention_norm_rope"):
+                q, k = self.preattention_function(q, k, self, mask, pe, k_pe)
 
             if sequence_parallel_context is not None and context_sequence_parallel:
-                q_heads, q_layout = sequence_to_head_parallel(q, heads=self.heads, dim_head=self.dim_head)
-                k_heads, k_layout = sequence_to_head_parallel(k, heads=self.heads, dim_head=self.dim_head)
-                v_heads, _ = sequence_to_head_parallel(v, heads=self.heads, dim_head=self.dim_head)
-                mask = sequence_parallel_attention_mask(
-                    mask,
-                    q_layout=q_layout,
-                    k_layout=k_layout,
-                    dtype=q.dtype,
-                    device=q.device,
-                )
+                with timing_context("attention.sequence_parallel_pack"):
+                    q_heads, q_layout = sequence_to_head_parallel(q, heads=self.heads, dim_head=self.dim_head)
+                    k_heads, k_layout = sequence_to_head_parallel(k, heads=self.heads, dim_head=self.dim_head)
+                    v_heads, _ = sequence_to_head_parallel(v, heads=self.heads, dim_head=self.dim_head)
+                    mask = sequence_parallel_attention_mask(
+                        mask,
+                        q_layout=q_layout,
+                        k_layout=k_layout,
+                        dtype=q.dtype,
+                        device=q.device,
+                    )
 
-                local_heads = q_heads.shape[2]
-                q_parallel = q_heads.reshape(q_heads.shape[0], q_heads.shape[1], local_heads * self.dim_head)
-                k_parallel = k_heads.reshape(k_heads.shape[0], k_heads.shape[1], local_heads * self.dim_head)
-                v_parallel = v_heads.reshape(v_heads.shape[0], v_heads.shape[1], local_heads * self.dim_head)
+                    local_heads = q_heads.shape[2]
+                    q_parallel = q_heads.reshape(q_heads.shape[0], q_heads.shape[1], local_heads * self.dim_head)
+                    k_parallel = k_heads.reshape(k_heads.shape[0], k_heads.shape[1], local_heads * self.dim_head)
+                    v_parallel = v_heads.reshape(v_heads.shape[0], v_heads.shape[1], local_heads * self.dim_head)
                 if mask is None:
-                    out = self.attention_function(q_parallel, k_parallel, v_parallel, local_heads)
+                    with timing_context("attention.kernel_unmasked"):
+                        out = self.attention_function(q_parallel, k_parallel, v_parallel, local_heads)
                 else:
-                    out = self.masked_attention_function(q_parallel, k_parallel, v_parallel, local_heads, mask)
-                out = head_to_sequence_parallel(
-                    out.view(out.shape[0], out.shape[1], local_heads, self.dim_head),
-                    heads=self.heads,
-                    dim_head=self.dim_head,
-                    layout=q_layout,
-                )
+                    with timing_context("attention.kernel_masked"):
+                        out = self.masked_attention_function(q_parallel, k_parallel, v_parallel, local_heads, mask)
+                with timing_context("attention.sequence_parallel_pack"):
+                    out = head_to_sequence_parallel(
+                        out.view(out.shape[0], out.shape[1], local_heads, self.dim_head),
+                        heads=self.heads,
+                        dim_head=self.dim_head,
+                        layout=q_layout,
+                    )
             else:
                 if mask is None:
-                    out = self.attention_function(q, k, v, self.heads)  # (B, T, H*D)
+                    with timing_context("attention.kernel_unmasked"):
+                        out = self.attention_function(q, k, v, self.heads)  # (B, T, H*D)
                 else:
-                    out = self.masked_attention_function(q, k, v, self.heads, mask)
+                    with timing_context("attention.kernel_masked"):
+                        out = self.masked_attention_function(q, k, v, self.heads, mask)
 
             if perturbation_mask is not None:
                 out = out * perturbation_mask + v * (1 - perturbation_mask)
 
         # Apply per-head gating if enabled
         if self.to_gate_logits is not None:
-            out = self.gated_attention_function(x, out, self)
+            with timing_context("attention.gating"):
+                out = self.gated_attention_function(x, out, self)
 
-        return self.to_out(out)
+        with timing_context("attention.to_out"):
+            return self.to_out(out)

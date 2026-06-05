@@ -223,6 +223,24 @@ def resolve_existing_path(path: str) -> str:
     return resolved
 
 
+def positive_int_arg(value: str) -> int:
+    try:
+        int_value = int(value)
+        if int_value < 1:
+            raise argparse.ArgumentTypeError("must be >= 1")
+        return int_value
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"must be an integer, got {value}") from e
+
+
+def output_path_for_run(output_path: str, run_index: int, runs: int) -> str:
+    if runs == 1:
+        return output_path
+
+    path = Path(output_path)
+    return str(path.with_name(f"{path.stem}_run{run_index}{path.suffix}"))
+
+
 QUANTIZATION_POLICIES = tuple(k.value for k in QuantizationKind)
 
 
@@ -308,6 +326,21 @@ def basic_arg_parser(
         type=resolve_path,
         required=True,
         help="Path to the output video file (MP4 format).",
+    )
+    parser.add_argument(
+        "--runs",
+        type=positive_int_arg,
+        default=1,
+        metavar="N",
+        help=(
+            "Number of in-process pipeline runs to execute. "
+            "When N > 1, output files are suffixed with _run1, _run2, ..."
+        ),
+    )
+    parser.add_argument(
+        "--profile-timing",
+        action="store_true",
+        help="Enable detailed timing for major pipeline modules. Disabled by default.",
     )
     parser.add_argument(
         "--seed",

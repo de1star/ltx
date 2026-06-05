@@ -21,6 +21,7 @@ from torch import nn
 
 from ltx_core.guidance.perturbations import BatchedPerturbationConfig
 from ltx_core.model.transformer.modality import Modality
+from ltx_core.timing import timing_context
 
 
 def _split_perturbations(config: BatchedPerturbationConfig, sizes: list[int]) -> list[BatchedPerturbationConfig]:
@@ -67,25 +68,27 @@ class BatchSplitAdapter(nn.Module):
         audio: Modality | None,
         perturbations: BatchedPerturbationConfig,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        batch_size = (video or audio).latent.shape[0]
+        with timing_context("batch_split.forward"):
+            batch_size = (video or audio).latent.shape[0]
 
-        if batch_size <= self._max_batch_size:
-            return self._model(video=video, audio=audio, perturbations=perturbations)
+            if batch_size <= self._max_batch_size:
+                with timing_context("batch_split.single_forward"):
+                    return self._model(video=video, audio=audio, perturbations=perturbations)
 
-        sizes = self._get_chunk_sizes(batch_size)
-        n = len(sizes)
+            sizes = self._get_chunk_sizes(batch_size)
+            n = len(sizes)
 
-        v_chunks = video.split(sizes) if video is not None else [None] * n
-        a_chunks = audio.split(sizes) if audio is not None else [None] * n
-        p_chunks = _split_perturbations(perturbations, sizes)
+            v_chunks = video.split(sizes) if video is not None else [None] * n
+            a_chunks = audio.split(sizes) if audio is not None else [None] * n
+            p_chunks = _split_perturbations(perturbations, sizes)
 
-        chunk_results = [
-            self._model(video=vc, audio=ac, perturbations=pc)
-            for vc, ac, pc in zip(v_chunks, a_chunks, p_chunks, strict=True)
-        ]
+            chunk_results = []
+            for vc, ac, pc in zip(v_chunks, a_chunks, p_chunks, strict=True):
+                with timing_context("batch_split.chunk_forward"):
+                    chunk_results.append(self._model(video=vc, audio=ac, perturbations=pc))
 
-        results_v, results_a = zip(*chunk_results, strict=True)
-        return _merge_tensors(list(results_v)), _merge_tensors(list(results_a))
+            results_v, results_a = zip(*chunk_results, strict=True)
+            return _merge_tensors(list(results_v)), _merge_tensors(list(results_a))
 
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         """Proxy attribute access to the wrapped model."""

@@ -10,7 +10,7 @@ import copy
 import dataclasses
 import logging
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from typing import Callable, TypeVar
 
@@ -50,6 +50,7 @@ from ltx_core.model.transformer.attention import (
     AttentionCallable,
     AttentionFunction,
 )
+from ltx_core.timing import TimingCollector
 from ltx_core.model.transformer.compiling import (
     CompilationConfig,
     build_compile_transformer_op,
@@ -331,6 +332,7 @@ class DiffusionStage:
         stepper: DiffusionStepProtocol | None = None,
         loop: Callable[..., tuple[LatentState | None, LatentState | None]] | None = None,
         max_batch_size: int = 1,
+        timing: TimingCollector | None = None,
     ) -> tuple[LatentState | None, LatentState | None]:
         """Run denoising with a pre-built transformer.
         Same semantics as ``__call__`` but accepts a pre-built transformer so
@@ -366,14 +368,17 @@ class DiffusionStage:
             audio_state = _build_state(audio, audio_tools, noiser, self._dtype, self._device)
 
         wrapped = BatchSplitAdapter(transformer, max_batch_size=max_batch_size)  # type: ignore[arg-type]
-        video_state, audio_state = loop(
-            sigmas=sigmas,
-            video_state=video_state,
-            audio_state=audio_state,
-            stepper=stepper,
-            transformer=wrapped,
-            denoiser=denoiser,
-        )
+        timer = timing.time("denoising_loop") if timing is not None else nullcontext()
+        activation = timing.activate() if timing is not None else nullcontext()
+        with timer, activation:
+            video_state, audio_state = loop(
+                sigmas=sigmas,
+                video_state=video_state,
+                audio_state=audio_state,
+                stepper=stepper,
+                transformer=wrapped,
+                denoiser=denoiser,
+            )
 
         if video_state is not None and video_tools is not None:
             video_state = video_tools.clear_conditioning(video_state)
@@ -398,6 +403,7 @@ class DiffusionStage:
         stepper: DiffusionStepProtocol | None = None,
         loop: Callable[..., tuple[LatentState | None, LatentState | None]] | None = None,
         max_batch_size: int = 1,
+        timing: TimingCollector | None = None,
     ) -> tuple[LatentState | None, LatentState | None]:
         """Build transformer -> run denoising loop -> free transformer.
         Returns ``(video_state | None, audio_state | None)`` with cleared
@@ -414,7 +420,11 @@ class DiffusionStage:
 
         mode = "streaming" if self._offload_mode != OffloadMode.NONE else "standard"
         logger.info("Building transformer (%s) from %s", mode, self._checkpoint_path)
-        with self._transformer_ctx(video_tools=video_tools) as transformer:
+        transformer_ctx = self._transformer_ctx(video_tools=video_tools)
+        timer = timing.time("transformer_build") if timing is not None else nullcontext()
+        with timer:
+            transformer = transformer_ctx.__enter__()
+        try:
             logger.info(
                 "Running denoising loop (%d steps, %dx%d %d frames @ %.1f fps)",
                 len(sigmas) - 1,
@@ -423,7 +433,7 @@ class DiffusionStage:
                 frames,
                 fps,
             )
-            return self.run(
+            result = self.run(
                 transformer,
                 denoiser,
                 sigmas,
@@ -437,7 +447,15 @@ class DiffusionStage:
                 stepper,
                 loop,
                 max_batch_size,
+                timing,
             )
+        except BaseException as exc:
+            suppress = transformer_ctx.__exit__(type(exc), exc, exc.__traceback__)
+            if not suppress:
+                raise
+        else:
+            transformer_ctx.__exit__(None, None, None)
+            return result
 
 
 # ---------------------------------------------------------------------------

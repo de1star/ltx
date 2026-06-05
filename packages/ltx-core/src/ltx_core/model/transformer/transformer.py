@@ -25,6 +25,7 @@ from ltx_core.model.transformer.ops import (
 from ltx_core.model.transformer.rope import LTXRopeType
 from ltx_core.model.transformer.transformer_args import TransformerArgs
 from ltx_core.utils import rms_norm
+from ltx_core.timing import timing_context
 
 
 @dataclass
@@ -275,64 +276,69 @@ class BasicAVTransformerBlock(torch.nn.Module):
         run_v2a = run_ax and (video is not None and vx.numel() > 0)
 
         if run_vx:
-            vshift_msa, vscale_msa, vgate_msa = self.get_ada_values(
-                self.scale_shift_table, vx.shape[0], video.timesteps, slice(0, 3)
-            )
-            norm_vx = self.ada_zero_function(vx, self.norm_eps, vscale_msa, vshift_msa)
+            with timing_context("block.ada_norm"):
+                vshift_msa, vscale_msa, vgate_msa = self.get_ada_values(
+                    self.scale_shift_table, vx.shape[0], video.timesteps, slice(0, 3)
+                )
+                norm_vx = self.ada_zero_function(vx, self.norm_eps, vscale_msa, vshift_msa)
             del vshift_msa, vscale_msa
 
-            vx_msa_out = self.attn1(
-                norm_vx,
-                pe=video.positional_embeddings,
-                mask=video.self_attention_mask,
-                perturbation_mask=video.self_attn_perturbation_mask,
-                all_perturbed=video.self_attn_all_perturbed,
-                context_sequence_parallel=True,
-            )
+            with timing_context("block.video_self_attn"):
+                vx_msa_out = self.attn1(
+                    norm_vx,
+                    pe=video.positional_embeddings,
+                    mask=video.self_attention_mask,
+                    perturbation_mask=video.self_attn_perturbation_mask,
+                    all_perturbed=video.self_attn_all_perturbed,
+                    context_sequence_parallel=True,
+                )
             vx = vx + vx_msa_out * vgate_msa
             del vgate_msa, norm_vx, vx_msa_out
-            vx = vx + self._apply_text_cross_attention(
-                vx,
-                video.context,
-                self.attn2,
-                self.scale_shift_table,
-                getattr(self, "prompt_scale_shift_table", None),
-                video.timesteps,
-                video.prompt_timestep,
-                video.context_mask,
-                cross_attention_adaln=self.cross_attention_adaln,
-                context_sequence_parallel=False,
-            )
+            with timing_context("block.video_text_cross_attn"):
+                vx = vx + self._apply_text_cross_attention(
+                    vx,
+                    video.context,
+                    self.attn2,
+                    self.scale_shift_table,
+                    getattr(self, "prompt_scale_shift_table", None),
+                    video.timesteps,
+                    video.prompt_timestep,
+                    video.context_mask,
+                    cross_attention_adaln=self.cross_attention_adaln,
+                    context_sequence_parallel=False,
+                )
 
         if run_ax:
-            ashift_msa, ascale_msa, agate_msa = self.get_ada_values(
-                self.audio_scale_shift_table, ax.shape[0], audio.timesteps, slice(0, 3)
-            )
-
-            norm_ax = self.ada_zero_function(ax, self.norm_eps, ascale_msa, ashift_msa)
+            with timing_context("block.ada_norm"):
+                ashift_msa, ascale_msa, agate_msa = self.get_ada_values(
+                    self.audio_scale_shift_table, ax.shape[0], audio.timesteps, slice(0, 3)
+                )
+                norm_ax = self.ada_zero_function(ax, self.norm_eps, ascale_msa, ashift_msa)
             del ashift_msa, ascale_msa
-            ax_msa_out = self.audio_attn1(
-                norm_ax,
-                pe=audio.positional_embeddings,
-                mask=audio.self_attention_mask,
-                perturbation_mask=audio.self_attn_perturbation_mask,
-                all_perturbed=audio.self_attn_all_perturbed,
-                context_sequence_parallel=None,
-            )
+            with timing_context("block.audio_self_attn"):
+                ax_msa_out = self.audio_attn1(
+                    norm_ax,
+                    pe=audio.positional_embeddings,
+                    mask=audio.self_attention_mask,
+                    perturbation_mask=audio.self_attn_perturbation_mask,
+                    all_perturbed=audio.self_attn_all_perturbed,
+                    context_sequence_parallel=None,
+                )
             ax = ax + ax_msa_out * agate_msa
             del agate_msa, norm_ax, ax_msa_out
-            ax = ax + self._apply_text_cross_attention(
-                ax,
-                audio.context,
-                self.audio_attn2,
-                self.audio_scale_shift_table,
-                getattr(self, "audio_prompt_scale_shift_table", None),
-                audio.timesteps,
-                audio.prompt_timestep,
-                audio.context_mask,
-                cross_attention_adaln=self.cross_attention_adaln,
-                context_sequence_parallel=False,
-            )
+            with timing_context("block.audio_text_cross_attn"):
+                ax = ax + self._apply_text_cross_attention(
+                    ax,
+                    audio.context,
+                    self.audio_attn2,
+                    self.audio_scale_shift_table,
+                    getattr(self, "audio_prompt_scale_shift_table", None),
+                    audio.timesteps,
+                    audio.prompt_timestep,
+                    audio.context_mask,
+                    cross_attention_adaln=self.cross_attention_adaln,
+                    context_sequence_parallel=False,
+                )
 
         # Audio - Video cross attention.
         if run_a2v or run_v2a:
@@ -341,86 +347,104 @@ class BasicAVTransformerBlock(torch.nn.Module):
             vx_pre_av = vx
             ax_pre_av = ax
             if run_a2v and not video.cross_attn_skip_all:
-                scale_ca_video_a2v, shift_ca_video_a2v, gate_out_a2v = self.get_av_ca_ada_values(
-                    self.scale_shift_table_a2v_ca_video,
-                    vx.shape[0],
-                    video.cross_scale_shift_timestep,
-                    video.cross_gate_timestep,
-                    slice(0, 2),
-                )
-                a2v_vx_scaled = self.ada_zero_function(vx_pre_av, self.norm_eps, scale_ca_video_a2v, shift_ca_video_a2v)
+                with timing_context("block.ada_norm"):
+                    scale_ca_video_a2v, shift_ca_video_a2v, gate_out_a2v = self.get_av_ca_ada_values(
+                        self.scale_shift_table_a2v_ca_video,
+                        vx.shape[0],
+                        video.cross_scale_shift_timestep,
+                        video.cross_gate_timestep,
+                        slice(0, 2),
+                    )
+                    a2v_vx_scaled = self.ada_zero_function(
+                        vx_pre_av, self.norm_eps, scale_ca_video_a2v, shift_ca_video_a2v
+                    )
                 del scale_ca_video_a2v, shift_ca_video_a2v
 
-                scale_ca_audio_a2v, shift_ca_audio_a2v, _ = self.get_av_ca_ada_values(
-                    self.scale_shift_table_a2v_ca_audio,
-                    ax.shape[0],
-                    audio.cross_scale_shift_timestep,
-                    audio.cross_gate_timestep,
-                    slice(0, 2),
-                )
-                a2v_ax_scaled = self.ada_zero_function(ax_pre_av, self.norm_eps, scale_ca_audio_a2v, shift_ca_audio_a2v)
-                del scale_ca_audio_a2v, shift_ca_audio_a2v
-                vx = vx + (
-                    self.audio_to_video_attn(
-                        a2v_vx_scaled,
-                        context=a2v_ax_scaled,
-                        pe=video.cross_positional_embeddings,
-                        k_pe=audio.cross_positional_embeddings,
-                        context_sequence_parallel=False,
+                with timing_context("block.ada_norm"):
+                    scale_ca_audio_a2v, shift_ca_audio_a2v, _ = self.get_av_ca_ada_values(
+                        self.scale_shift_table_a2v_ca_audio,
+                        ax.shape[0],
+                        audio.cross_scale_shift_timestep,
+                        audio.cross_gate_timestep,
+                        slice(0, 2),
                     )
-                    * gate_out_a2v
-                    * video.cross_attn_perturbation_mask
-                )
+                    a2v_ax_scaled = self.ada_zero_function(
+                        ax_pre_av, self.norm_eps, scale_ca_audio_a2v, shift_ca_audio_a2v
+                    )
+                del scale_ca_audio_a2v, shift_ca_audio_a2v
+                with timing_context("block.a2v_cross_attn"):
+                    vx = vx + (
+                        self.audio_to_video_attn(
+                            a2v_vx_scaled,
+                            context=a2v_ax_scaled,
+                            pe=video.cross_positional_embeddings,
+                            k_pe=audio.cross_positional_embeddings,
+                            context_sequence_parallel=False,
+                        )
+                        * gate_out_a2v
+                        * video.cross_attn_perturbation_mask
+                    )
                 del gate_out_a2v, a2v_vx_scaled, a2v_ax_scaled
 
             if run_v2a and not audio.cross_attn_skip_all:
-                scale_ca_audio_v2a, shift_ca_audio_v2a, gate_out_v2a = self.get_av_ca_ada_values(
-                    self.scale_shift_table_a2v_ca_audio,
-                    ax.shape[0],
-                    audio.cross_scale_shift_timestep,
-                    audio.cross_gate_timestep,
-                    slice(2, 4),
-                )
-                v2a_ax_scaled = self.ada_zero_function(ax_pre_av, self.norm_eps, scale_ca_audio_v2a, shift_ca_audio_v2a)
-                del scale_ca_audio_v2a, shift_ca_audio_v2a
-                scale_ca_video_v2a, shift_ca_video_v2a, _ = self.get_av_ca_ada_values(
-                    self.scale_shift_table_a2v_ca_video,
-                    vx.shape[0],
-                    video.cross_scale_shift_timestep,
-                    video.cross_gate_timestep,
-                    slice(2, 4),
-                )
-                v2a_vx_scaled = self.ada_zero_function(vx_pre_av, self.norm_eps, scale_ca_video_v2a, shift_ca_video_v2a)
-                del scale_ca_video_v2a, shift_ca_video_v2a
-                ax = ax + (
-                    self.video_to_audio_attn(
-                        v2a_ax_scaled,
-                        context=v2a_vx_scaled,
-                        pe=audio.cross_positional_embeddings,
-                        k_pe=video.cross_positional_embeddings,
-                        context_sequence_parallel=False,
+                with timing_context("block.ada_norm"):
+                    scale_ca_audio_v2a, shift_ca_audio_v2a, gate_out_v2a = self.get_av_ca_ada_values(
+                        self.scale_shift_table_a2v_ca_audio,
+                        ax.shape[0],
+                        audio.cross_scale_shift_timestep,
+                        audio.cross_gate_timestep,
+                        slice(2, 4),
                     )
-                    * gate_out_v2a
-                    * audio.cross_attn_perturbation_mask
-                )
+                    v2a_ax_scaled = self.ada_zero_function(
+                        ax_pre_av, self.norm_eps, scale_ca_audio_v2a, shift_ca_audio_v2a
+                    )
+                del scale_ca_audio_v2a, shift_ca_audio_v2a
+                with timing_context("block.ada_norm"):
+                    scale_ca_video_v2a, shift_ca_video_v2a, _ = self.get_av_ca_ada_values(
+                        self.scale_shift_table_a2v_ca_video,
+                        vx.shape[0],
+                        video.cross_scale_shift_timestep,
+                        video.cross_gate_timestep,
+                        slice(2, 4),
+                    )
+                    v2a_vx_scaled = self.ada_zero_function(
+                        vx_pre_av, self.norm_eps, scale_ca_video_v2a, shift_ca_video_v2a
+                    )
+                del scale_ca_video_v2a, shift_ca_video_v2a
+                with timing_context("block.v2a_cross_attn"):
+                    ax = ax + (
+                        self.video_to_audio_attn(
+                            v2a_ax_scaled,
+                            context=v2a_vx_scaled,
+                            pe=audio.cross_positional_embeddings,
+                            k_pe=video.cross_positional_embeddings,
+                            context_sequence_parallel=False,
+                        )
+                        * gate_out_v2a
+                        * audio.cross_attn_perturbation_mask
+                    )
                 del gate_out_v2a, v2a_vx_scaled, v2a_ax_scaled
             del vx_pre_av, ax_pre_av
 
         if run_vx:
-            vshift_mlp, vscale_mlp, vgate_mlp = self.get_ada_values(
-                self.scale_shift_table, vx.shape[0], video.timesteps, slice(3, 6)
-            )
-            vx_scaled = self.ada_zero_function(vx, self.norm_eps, vscale_mlp, vshift_mlp)
-            vx = vx + self.ff(vx_scaled) * vgate_mlp
+            with timing_context("block.ada_norm"):
+                vshift_mlp, vscale_mlp, vgate_mlp = self.get_ada_values(
+                    self.scale_shift_table, vx.shape[0], video.timesteps, slice(3, 6)
+                )
+                vx_scaled = self.ada_zero_function(vx, self.norm_eps, vscale_mlp, vshift_mlp)
+            with timing_context("block.video_ff"):
+                vx = vx + self.ff(vx_scaled) * vgate_mlp
 
             del vshift_mlp, vscale_mlp, vgate_mlp, vx_scaled
 
         if run_ax:
-            ashift_mlp, ascale_mlp, agate_mlp = self.get_ada_values(
-                self.audio_scale_shift_table, ax.shape[0], audio.timesteps, slice(3, 6)
-            )
-            ax_scaled = self.ada_zero_function(ax, self.norm_eps, ascale_mlp, ashift_mlp)
-            ax = ax + self.audio_ff(ax_scaled) * agate_mlp
+            with timing_context("block.ada_norm"):
+                ashift_mlp, ascale_mlp, agate_mlp = self.get_ada_values(
+                    self.audio_scale_shift_table, ax.shape[0], audio.timesteps, slice(3, 6)
+                )
+                ax_scaled = self.ada_zero_function(ax, self.norm_eps, ascale_mlp, ashift_mlp)
+            with timing_context("block.audio_ff"):
+                ax = ax + self.audio_ff(ax_scaled) * agate_mlp
 
             del ashift_mlp, ascale_mlp, agate_mlp, ax_scaled
 

@@ -1,6 +1,7 @@
 import torch
 
 from ltx_core.model.transformer.gelu_approx import GELUApprox
+from ltx_core.timing import timing_context
 
 
 class FeedForward(torch.nn.Module):
@@ -12,4 +13,7 @@ class FeedForward(torch.nn.Module):
         self.net = torch.nn.Sequential(project_in, torch.nn.Identity(), torch.nn.Linear(inner_dim, dim_out))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+        with timing_context("ff.project_in_gelu"):
+            x = self.net[0](x)
+        with timing_context("ff.project_out"):
+            return self.net[2](x)

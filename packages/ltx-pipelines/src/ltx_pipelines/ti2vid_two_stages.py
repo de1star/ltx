@@ -1,6 +1,7 @@
 import logging
 import time
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -17,11 +18,13 @@ from ltx_core.loader.registry import Registry
 from ltx_core.model.transformer.compiling import CompilationConfig
 from ltx_core.model.video_vae import TilingConfig, get_video_chunks_number
 from ltx_core.quantization import QuantizationPolicy
+from ltx_core.timing import TimingCollector
 from ltx_core.types import Audio, VideoPixelShape
 from ltx_pipelines.utils.args import (
     ImageConditioningInput,
     default_2_stage_arg_parser,
     detect_checkpoint_path,
+    output_path_for_run,
 )
 from ltx_pipelines.utils.blocks import (
     AudioDecoder,
@@ -151,6 +154,7 @@ class TI2VidTwoStagesPipeline:
         max_batch_size: int = 1,
         stage_1_sigmas: torch.Tensor | None = None,
         stage_2_sigmas: torch.Tensor = STAGE_2_DISTILLED_SIGMAS,
+        timing: TimingCollector | None = None,
     ) -> tuple[Iterator[torch.Tensor], Audio]:
         assert_resolution(height=height, width=width, is_two_stage=True)
 
@@ -158,12 +162,14 @@ class TI2VidTwoStagesPipeline:
         noiser = GaussianNoiser(generator=generator)
         dtype = torch.bfloat16
 
-        ctx_p, ctx_n = self.prompt_encoder(
-            [prompt, negative_prompt],
-            enhance_first_prompt=enhance_prompt,
-            enhance_prompt_image=images[0][0] if len(images) > 0 else None,
-            enhance_prompt_seed=seed,
-        )
+        prompt_timer = timing.time("prompt_encoder") if timing is not None else nullcontext()
+        with prompt_timer:
+            ctx_p, ctx_n = self.prompt_encoder(
+                [prompt, negative_prompt],
+                enhance_first_prompt=enhance_prompt,
+                enhance_prompt_image=images[0][0] if len(images) > 0 else None,
+                enhance_prompt_seed=seed,
+            )
         v_context_p, a_context_p = ctx_p.video_encoding, ctx_p.audio_encoding
         v_context_n, a_context_n = ctx_n.video_encoding, ctx_n.audio_encoding
 
@@ -175,16 +181,17 @@ class TI2VidTwoStagesPipeline:
             height=height // 2,
             fps=frame_rate,
         )
-        stage_1_conditionings = self.image_conditioner(
-            lambda enc: combined_image_conditionings(
-                images=images,
-                height=stage_1_output_shape.height,
-                width=stage_1_output_shape.width,
-                video_encoder=enc,
-                dtype=dtype,
-                device=self.device,
+        with timing.time("image_conditioner") if timing is not None else nullcontext():
+            stage_1_conditionings = self.image_conditioner(
+                lambda enc: combined_image_conditionings(
+                    images=images,
+                    height=stage_1_output_shape.height,
+                    width=stage_1_output_shape.width,
+                    video_encoder=enc,
+                    dtype=dtype,
+                    device=self.device,
+                )
             )
-        )
 
         sigmas = (
             stage_1_sigmas if stage_1_sigmas is not None else self._scheduler.execute(steps=num_inference_steps)
@@ -212,22 +219,26 @@ class TI2VidTwoStagesPipeline:
             video=ModalitySpec(context=v_context_p, conditionings=stage_1_conditionings),
             audio=ModalitySpec(context=a_context_p),
             max_batch_size=max_batch_size,
+            timing=timing,
         )
 
         # Stage 2: Upsample and refine the video at higher resolution with distilled LoRA.
-        upscaled_video_latent = self.upsampler(video_state.latent[:1])
+        upsampler_timer = timing.time("video_upsampler") if timing is not None else nullcontext()
+        with upsampler_timer:
+            upscaled_video_latent = self.upsampler(video_state.latent[:1])
 
         stage_2_sigmas = stage_2_sigmas.to(dtype=torch.float32, device=self.device)
-        stage_2_conditionings = self.image_conditioner(
-            lambda enc: combined_image_conditionings(
-                images=images,
-                height=height,
-                width=width,
-                video_encoder=enc,
-                dtype=dtype,
-                device=self.device,
+        with timing.time("image_conditioner") if timing is not None else nullcontext():
+            stage_2_conditionings = self.image_conditioner(
+                lambda enc: combined_image_conditionings(
+                    images=images,
+                    height=height,
+                    width=width,
+                    video_encoder=enc,
+                    dtype=dtype,
+                    device=self.device,
+                )
             )
-        )
 
         video_state, audio_state = self.stage_2(
             denoiser=SimpleDenoiser(v_context=v_context_p, a_context=a_context_p),
@@ -248,13 +259,20 @@ class TI2VidTwoStagesPipeline:
                 noise_scale=stage_2_sigmas[0].item(),
                 initial_latent=audio_state.latent,
             ),
+            timing=timing,
         )
 
-        decoded_video = self.video_decoder(video_state.latent, tiling_config, generator)
+        video_timer = timing.time("video_decoder") if timing is not None else nullcontext()
+        with video_timer:
+            decoded_video = self.video_decoder(video_state.latent, tiling_config, generator)
+        if timing is not None:
+            decoded_video = timing.wrap_iterator("video_decoder", decoded_video)
 
         _synchronize_device(self.device)
         audio_decode_start = time.perf_counter()
-        decoded_audio = self.audio_decoder(audio_state.latent)
+        audio_timer = timing.time("audio_decoder") if timing is not None else nullcontext()
+        with audio_timer:
+            decoded_audio = self.audio_decoder(audio_state.latent)
         _synchronize_device(self.device)
         audio_decode_elapsed = time.perf_counter() - audio_decode_start
         print(f"Audio decoder elapsed: {audio_decode_elapsed:.3f}s")
@@ -281,49 +299,56 @@ def main() -> None:
     default_tiling_config = TilingConfig.default()
     tiling_config = TilingConfig(spatial_config=None, temporal_config=default_tiling_config.temporal_config)
     video_chunks_number = get_video_chunks_number(args.num_frames, tiling_config)
-    video, audio = pipeline(
-        prompt=args.prompt,
-        negative_prompt=args.negative_prompt,
-        seed=args.seed,
-        height=args.height,
-        width=args.width,
-        num_frames=args.num_frames,
-        frame_rate=args.frame_rate,
-        num_inference_steps=args.num_inference_steps,
-        video_guider_params=MultiModalGuiderParams(
-            cfg_scale=args.video_cfg_guidance_scale,
-            stg_scale=args.video_stg_guidance_scale,
-            rescale_scale=args.video_rescale_scale,
-            modality_scale=args.a2v_guidance_scale,
-            skip_step=args.video_skip_step,
-            stg_blocks=args.video_stg_blocks,
-        ),
-        audio_guider_params=MultiModalGuiderParams(
-            cfg_scale=args.audio_cfg_guidance_scale,
-            stg_scale=args.audio_stg_guidance_scale,
-            rescale_scale=args.audio_rescale_scale,
-            modality_scale=args.v2a_guidance_scale,
-            skip_step=args.audio_skip_step,
-            stg_blocks=args.audio_stg_blocks,
-        ),
-        images=args.images,
-        tiling_config=tiling_config,
-        max_batch_size=args.max_batch_size,
-    )
-    video_decode_timing = VideoDecodeTiming()
-    timed_video = _timed_video_iterator(video, pipeline.device, video_decode_timing)
+    for run in range(1, args.runs + 1):
+        output_path = output_path_for_run(args.output_path, run, args.runs)
+        print(f"Starting run {run}/{args.runs}")
+        timing = TimingCollector(enabled=args.profile_timing, device=pipeline.device)
+        video, audio = pipeline(
+            prompt=args.prompt,
+            negative_prompt=args.negative_prompt,
+            seed=args.seed,
+            height=args.height,
+            width=args.width,
+            num_frames=args.num_frames,
+            frame_rate=args.frame_rate,
+            num_inference_steps=args.num_inference_steps,
+            video_guider_params=MultiModalGuiderParams(
+                cfg_scale=args.video_cfg_guidance_scale,
+                stg_scale=args.video_stg_guidance_scale,
+                rescale_scale=args.video_rescale_scale,
+                modality_scale=args.a2v_guidance_scale,
+                skip_step=args.video_skip_step,
+                stg_blocks=args.video_stg_blocks,
+            ),
+            audio_guider_params=MultiModalGuiderParams(
+                cfg_scale=args.audio_cfg_guidance_scale,
+                stg_scale=args.audio_stg_guidance_scale,
+                rescale_scale=args.audio_rescale_scale,
+                modality_scale=args.v2a_guidance_scale,
+                skip_step=args.audio_skip_step,
+                stg_blocks=args.audio_stg_blocks,
+            ),
+            images=args.images,
+            tiling_config=tiling_config,
+            max_batch_size=args.max_batch_size,
+            timing=timing,
+        )
+        video_decode_timing = VideoDecodeTiming()
+        timed_video = _timed_video_iterator(video, pipeline.device, video_decode_timing)
 
-    encode_video(
-        video=timed_video,
-        fps=args.frame_rate,
-        audio=audio,
-        output_path=args.output_path,
-        video_chunks_number=video_chunks_number,
-    )
-    print(
-        f"Video decoder elapsed: {video_decode_timing.elapsed_s:.3f}s "
-        f"({video_decode_timing.chunks} chunks, {video_decode_timing.frames} frames)"
-    )
+        with timing.time("media_encode"):
+            encode_video(
+                video=timed_video,
+                fps=args.frame_rate,
+                audio=audio,
+                output_path=output_path,
+                video_chunks_number=video_chunks_number,
+            )
+        print(
+            f"Video decoder elapsed: {video_decode_timing.elapsed_s:.3f}s "
+            f"({video_decode_timing.chunks} chunks, {video_decode_timing.frames} frames)"
+        )
+        timing.print_summary(f"run {run}/{args.runs}")
 
 
 if __name__ == "__main__":
