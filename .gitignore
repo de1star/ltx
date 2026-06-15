@@ -19,12 +19,15 @@ checkpoints/
 .DS_Store
 tmp
 .wandb
+*.tar
 
 # Model checkpoints
 *.ckpt
 *.pt
 *.safetensors
 *.sft
+*.model
+ltx_deps/
 
 # Media files
 *.exr

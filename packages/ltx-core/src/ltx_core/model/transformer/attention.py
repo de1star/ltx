@@ -14,6 +14,12 @@ from ltx_core.model.transformer.ops import (
     PytorchPreAttention,
 )
 from ltx_core.model.transformer.rope import LTXRopeType
+from ltx_core.model.transformer.sequence_parallel import (
+    get_sequence_parallel_context,
+    head_to_sequence_parallel,
+    sequence_parallel_attention_mask,
+    sequence_to_head_parallel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +34,6 @@ def _torch_default_sdpa_priority() -> list[SDPBackend]:
     rename/removal surfaces on a controlled torch bump rather than silently.
     """
     return [SDPBackend(p) for p in torch._C._get_sdp_priority_order()]
-
 
 memory_efficient_attention = None
 flash_attn_interface = None
@@ -491,6 +496,7 @@ class Attention(torch.nn.Module):
         k_pe: torch.Tensor | None = None,
         perturbation_mask: torch.Tensor | None = None,
         all_perturbed: bool = False,
+        context_sequence_parallel: bool | None = None,
     ) -> torch.Tensor:
         """Multi-head attention with optional RoPE, perturbation masking, and per-head gating.
         When ``perturbation_mask`` is all zeros, the expensive query/key path
@@ -518,7 +524,12 @@ class Attention(torch.nn.Module):
         Returns:
             Output tensor of shape ``(B, T, query_dim)``.
         """
-        context = x if context is None else context
+        is_self_attention = context is None
+        context = x if is_self_attention else context
+        # Only transformer blocks opt into SP explicitly. Other Attention users
+        # (for example Gemma embedding connectors) keep the single-process layout.
+        sequence_parallel_context = get_sequence_parallel_context() if context_sequence_parallel is not None else None
+        context_sequence_parallel = is_self_attention if context_sequence_parallel is None else context_sequence_parallel
         use_attention = not all_perturbed
 
         v = self.to_v(context)
@@ -529,10 +540,38 @@ class Attention(torch.nn.Module):
             q = self.to_q(x)
             k = self.to_k(context)
             q, k = self.preattention_function(q, k, self, mask, pe, k_pe)
-            if mask is None:
-                out = self.attention_function(q, k, v, self.heads)  # (B, T, H*D)
+
+            if sequence_parallel_context is not None and context_sequence_parallel:
+                q_heads, q_layout = sequence_to_head_parallel(q, heads=self.heads, dim_head=self.dim_head)
+                k_heads, k_layout = sequence_to_head_parallel(k, heads=self.heads, dim_head=self.dim_head)
+                v_heads, _ = sequence_to_head_parallel(v, heads=self.heads, dim_head=self.dim_head)
+                mask = sequence_parallel_attention_mask(
+                    mask,
+                    q_layout=q_layout,
+                    k_layout=k_layout,
+                    dtype=q.dtype,
+                    device=q.device,
+                )
+
+                local_heads = q_heads.shape[2]
+                q_parallel = q_heads.reshape(q_heads.shape[0], q_heads.shape[1], local_heads * self.dim_head)
+                k_parallel = k_heads.reshape(k_heads.shape[0], k_heads.shape[1], local_heads * self.dim_head)
+                v_parallel = v_heads.reshape(v_heads.shape[0], v_heads.shape[1], local_heads * self.dim_head)
+                if mask is None:
+                    out = self.attention_function(q_parallel, k_parallel, v_parallel, local_heads)
+                else:
+                    out = self.masked_attention_function(q_parallel, k_parallel, v_parallel, local_heads, mask)
+                out = head_to_sequence_parallel(
+                    out.view(out.shape[0], out.shape[1], local_heads, self.dim_head),
+                    heads=self.heads,
+                    dim_head=self.dim_head,
+                    layout=q_layout,
+                )
             else:
-                out = self.masked_attention_function(q, k, v, self.heads, mask)
+                if mask is None:
+                    out = self.attention_function(q, k, v, self.heads)  # (B, T, H*D)
+                else:
+                    out = self.masked_attention_function(q, k, v, self.heads, mask)
 
             if perturbation_mask is not None:
                 out = out * perturbation_mask + v * (1 - perturbation_mask)

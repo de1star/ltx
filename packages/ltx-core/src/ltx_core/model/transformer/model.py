@@ -17,6 +17,8 @@ from ltx_core.model.transformer.transformer_args import (
     MultiModalTransformerArgsPreprocessor,
     TransformerArgs,
     TransformerArgsPreprocessor,
+    gather_transformer_args,
+    shard_transformer_args,
 )
 from ltx_core.utils import to_denoised
 
@@ -359,6 +361,8 @@ class LTXModel(torch.nn.Module):
             batch_size = (video or audio).x.shape[0]
             perturbations = BatchedPerturbationConfig.empty(batch_size)
 
+        video = shard_transformer_args(video)
+
         for block_idx, block in enumerate(self.transformer_blocks):
             if video is not None:
                 video = self.block_input_processor(
@@ -387,7 +391,7 @@ class LTXModel(torch.nn.Module):
             else:
                 video, audio = block(video=video, audio=audio)
 
-        return video, audio
+        return gather_transformer_args(video), audio
 
     def _process_output(
         self,

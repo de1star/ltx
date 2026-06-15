@@ -1,0 +1,27 @@
+# Keep the Docker build context focused on the uv workspace and source tree.
+# Model assets are expected to be mounted at runtime instead of baked into the image.
+
+# VCS and editor metadata
+.git
+.gitignore
+.cursor/
+.idea/
+.vscode/
+
+# Python environments and caches
+.venv/
+**/.venv/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/.cache/
+**/.mypy_cache/
+**/.pytest_cache/
+**/.ruff_cache/
+
+# Local build and runtime outputs
+outputs/
+tests/outputs/
+
+# Local model assets
+ltx_deps/

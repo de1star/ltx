@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Any, Callable, Iterator, List, Tuple
 
 import torch
@@ -11,7 +12,12 @@ from ltx_core.model.video_vae.convolution import make_conv_nd
 from ltx_core.model.video_vae.enums import LogVarianceType, NormLayerType, PaddingModeType
 from ltx_core.model.video_vae.ops import PerChannelStatistics, patchify, unpatchify
 from ltx_core.model.video_vae.resnet import ResnetBlock3D, UNetMidBlock3D
+from ltx_core.model.video_vae.runtime_domain_parallel import (
+    get_runtime_domain_parallel,
+    set_runtime_params,
+)
 from ltx_core.model.video_vae.sampling import DepthToSpaceUpsample, SpaceToDepthDownsample
+from ltx_core.model.video_vae.spatial_domain_parallel import _split_1d, distributed_group_norm_hw
 from ltx_core.model.video_vae.tiling import TilingConfig
 from ltx_core.tiling import (
     DEFAULT_MAPPING_OPERATION,
@@ -33,6 +39,28 @@ from ltx_core.tiling import (
 from ltx_core.types import VIDEO_SCALE_FACTORS, SpatioTemporalScaleFactors, VideoLatentShape
 
 logger: logging.Logger = logging.getLogger(__name__)
+
+
+def _env_flag(name: str, *, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _trace_domain_parallel(message: str) -> None:
+    if not _env_flag("LTX_VAE_DOMAIN_PARALLEL_TRACE_TILES"):
+        return
+    rank = os.environ.get("RANK", "0")
+    trace_ranks = os.environ.get("LTX_VAE_DOMAIN_PARALLEL_TRACE_RANKS", "0").strip().lower()
+    allowed_ranks = {part.strip() for part in trace_ranks.split(",") if part.strip()}
+    if trace_ranks not in {"all", "*"} and rank not in allowed_ranks:
+        return
+    print(f"[rank{rank}] {message}", flush=True)
+
+
+def _scale_splits(splits: list[tuple[int, int]], factor: int) -> list[tuple[int, int]]:
+    return [(start * factor, end * factor) for start, end in splits]
 
 
 def _make_encoder_block(
@@ -615,6 +643,9 @@ class VideoDecoder(nn.Module):
         self.causal = causal
         self.timestep_conditioning = timestep_conditioning
         self._norm_num_groups = self._DEFAULT_NORM_NUM_GROUPS
+        self.decoder_spatial_padding_mode = decoder_spatial_padding_mode
+        self.enable_spatial_domain_parallel = False
+        self.min_domain_parallel_hw = 16
 
         # Per-channel statistics for denormalizing latents
         self.per_channel_statistics = PerChannelStatistics(latent_channels=in_channels)
@@ -680,6 +711,10 @@ class VideoDecoder(nn.Module):
             )
             self.last_scale_shift_table = nn.Parameter(torch.empty(2, feature_channels))
 
+    def configure_domain_parallel(self, *, enabled: bool, min_hw: int = 16) -> None:
+        self.enable_spatial_domain_parallel = enabled
+        self.min_domain_parallel_hw = min_hw
+
     def forward(
         self,
         sample: torch.Tensor,
@@ -724,57 +759,163 @@ class VideoDecoder(nn.Module):
         if timestep is None and self.timestep_conditioning:
             timestep = torch.full((batch_size,), self.decode_timestep, device=sample.device, dtype=sample.dtype)
 
-        sample = self.conv_in(sample, causal=self.causal)
+        runtime_domain_parallel = None
+        global_h: int | None = None
+        global_w: int | None = None
+        h_splits: list[tuple[int, int]] | None = None
+        w_splits: list[tuple[int, int]] | None = None
+        use_domain_parallel = False
+        domain_parallel_reason = "disabled_on_decoder"
 
-        scaled_timestep = None
-        if self.timestep_conditioning:
-            if timestep is None:
-                raise ValueError("'timestep' parameter must be provided when 'timestep_conditioning' is True")
-            scaled_timestep = timestep * self.timestep_scale_multiplier.to(sample)
+        if self.enable_spatial_domain_parallel:
+            domain_parallel_reason = "runtime_not_initialized"
+            runtime_domain_parallel = get_runtime_domain_parallel()
+            if runtime_domain_parallel is not None:
+                global_h = int(sample.shape[3])
+                global_w = int(sample.shape[4])
+                candidate_h_splits = _split_1d(global_h, runtime_domain_parallel.p_h)
+                candidate_w_splits = _split_1d(global_w, runtime_domain_parallel.p_w)
+                min_local_h = min(he - hs for hs, he in candidate_h_splits)
+                min_local_w = min(we - ws for ws, we in candidate_w_splits)
+                min_local_extent = 2 if self.decoder_spatial_padding_mode == PaddingModeType.REFLECT else 1
+                domain_parallel_reason = (
+                    f"input_hw={global_h}x{global_w}, min_local_hw={min_local_h}x{min_local_w}, "
+                    f"required_global_hw>={max(self.min_domain_parallel_hw, runtime_domain_parallel.p_h)}x"
+                    f"{max(self.min_domain_parallel_hw, runtime_domain_parallel.p_w)}, "
+                    f"required_local_extent>={min_local_extent}"
+                )
 
-        for up_block in self.up_blocks:
-            if isinstance(up_block, UNetMidBlock3D):
-                block_kwargs = {
-                    "causal": self.causal,
-                    "timestep": scaled_timestep if self.timestep_conditioning else None,
-                    "generator": generator,
-                }
-                sample = up_block(sample, **block_kwargs)
-            elif isinstance(up_block, ResnetBlock3D):
-                sample = up_block(sample, causal=self.causal, generator=generator)
+                if (
+                    global_h >= max(self.min_domain_parallel_hw, runtime_domain_parallel.p_h)
+                    and global_w >= max(self.min_domain_parallel_hw, runtime_domain_parallel.p_w)
+                    and min_local_h >= min_local_extent
+                    and min_local_w >= min_local_extent
+                ):
+                    use_domain_parallel = True
+                    h_splits = candidate_h_splits
+                    w_splits = candidate_w_splits
+                    hs, he = h_splits[runtime_domain_parallel.coord_h]
+                    ws, we = w_splits[runtime_domain_parallel.coord_w]
+                    sample = sample[:, :, :, hs:he, ws:we].contiguous()
+                    set_runtime_params(global_h, global_w, h_splits, w_splits)
+                    domain_parallel_reason = (
+                        f"active input_hw={global_h}x{global_w}, local_slice=({hs}:{he},{ws}:{we}), "
+                        f"grid={runtime_domain_parallel.p_h}x{runtime_domain_parallel.p_w}"
+                    )
+
+        _trace_domain_parallel(
+            "VAE domain parallel forward: "
+            f"active={use_domain_parallel}, {domain_parallel_reason}, input_shape={tuple(sample.shape)}"
+        )
+
+        try:
+            sample = self.conv_in(sample, causal=self.causal)
+
+            scaled_timestep = None
+            if self.timestep_conditioning:
+                if timestep is None:
+                    raise ValueError("'timestep' parameter must be provided when 'timestep_conditioning' is True")
+                scaled_timestep = timestep * self.timestep_scale_multiplier.to(sample)
+
+            for up_block in self.up_blocks:
+                if isinstance(up_block, UNetMidBlock3D):
+                    block_kwargs = {
+                        "causal": self.causal,
+                        "timestep": scaled_timestep if self.timestep_conditioning else None,
+                        "generator": generator,
+                    }
+                    sample = up_block(sample, **block_kwargs)
+                elif isinstance(up_block, ResnetBlock3D):
+                    sample = up_block(sample, causal=self.causal, generator=generator)
+                else:
+                    sample = up_block(sample, causal=self.causal)
+
+                if use_domain_parallel and isinstance(up_block, DepthToSpaceUpsample):
+                    assert global_h is not None
+                    assert global_w is not None
+                    assert h_splits is not None
+                    assert w_splits is not None
+                    scale_h = int(up_block.stride[1])
+                    scale_w = int(up_block.stride[2])
+                    if scale_h != 1:
+                        global_h *= scale_h
+                        h_splits = _scale_splits(h_splits, scale_h)
+                    if scale_w != 1:
+                        global_w *= scale_w
+                        w_splits = _scale_splits(w_splits, scale_w)
+                    set_runtime_params(global_h, global_w, h_splits, w_splits)
+
+            if use_domain_parallel and isinstance(self.conv_norm_out, nn.GroupNorm):
+                assert runtime_domain_parallel is not None
+                assert global_h is not None
+                assert global_w is not None
+                sample = distributed_group_norm_hw(
+                    sample,
+                    self.conv_norm_out,
+                    runtime_domain_parallel,
+                    global_t=sample.shape[2],
+                    global_h=global_h,
+                    global_w=global_w,
+                )
             else:
-                sample = up_block(sample, causal=self.causal)
+                sample = self.conv_norm_out(sample)
 
-        sample = self.conv_norm_out(sample)
+            if self.timestep_conditioning:
+                embedded_timestep = self.last_time_embedder(
+                    timestep=scaled_timestep.flatten(),
+                    hidden_dtype=sample.dtype,
+                )
+                embedded_timestep = embedded_timestep.view(batch_size, embedded_timestep.shape[-1], 1, 1, 1)
+                ada_values = self.last_scale_shift_table[None, ..., None, None, None].to(
+                    device=sample.device, dtype=sample.dtype
+                ) + embedded_timestep.reshape(
+                    batch_size,
+                    2,
+                    -1,
+                    embedded_timestep.shape[-3],
+                    embedded_timestep.shape[-2],
+                    embedded_timestep.shape[-1],
+                )
+                shift, scale = ada_values.unbind(dim=1)
+                sample = sample * (1 + scale) + shift
 
-        if self.timestep_conditioning:
-            embedded_timestep = self.last_time_embedder(
-                timestep=scaled_timestep.flatten(),
-                hidden_dtype=sample.dtype,
-            )
-            embedded_timestep = embedded_timestep.view(batch_size, embedded_timestep.shape[-1], 1, 1, 1)
-            ada_values = self.last_scale_shift_table[None, ..., None, None, None].to(
-                device=sample.device, dtype=sample.dtype
-            ) + embedded_timestep.reshape(
-                batch_size,
-                2,
-                -1,
-                embedded_timestep.shape[-3],
-                embedded_timestep.shape[-2],
-                embedded_timestep.shape[-1],
-            )
-            shift, scale = ada_values.unbind(dim=1)
-            sample = sample * (1 + scale) + shift
+            sample = self.conv_act(sample)
+            sample = self.conv_out(sample, causal=self.causal)
 
-        sample = self.conv_act(sample)
-        sample = self.conv_out(sample, causal=self.causal)
+            # Final spatial expansion: reverse the initial patchify from encoder
+            # Moves pixels from channels back to spatial dimensions
+            # Example: (B, 48, F, 128, 128) -> (B, 3, F, 512, 512) with patch_size=4
+            sample = unpatchify(sample, patch_size_hw=self.patch_size, patch_size_t=1)
 
-        # Final spatial expansion: reverse the initial patchify from encoder
-        # Moves pixels from channels back to spatial dimensions
-        # Example: (B, 48, F, 128, 128) -> (B, 3, F, 512, 512) with patch_size=4
-        sample = unpatchify(sample, patch_size_hw=self.patch_size, patch_size_t=1)
+            if use_domain_parallel:
+                assert runtime_domain_parallel is not None
+                assert global_h is not None
+                assert global_w is not None
+                assert h_splits is not None
+                assert w_splits is not None
+                if self.patch_size != 1:
+                    global_h *= self.patch_size
+                    global_w *= self.patch_size
+                    h_splits = _scale_splits(h_splits, self.patch_size)
+                    w_splits = _scale_splits(w_splits, self.patch_size)
+                if _env_flag("LTX_VAE_BENCH_SKIP_FINAL_GATHER"):
+                    _trace_domain_parallel(
+                        "VAE domain parallel final gather skipped: "
+                        f"local_shape={tuple(sample.shape)}, global_hw={global_h}x{global_w}"
+                    )
+                else:
+                    sample = runtime_domain_parallel.all_gather_hw(
+                        sample,
+                        global_h,
+                        global_w,
+                        h_splits=h_splits,
+                        w_splits=w_splits,
+                    )
 
-        return sample.to(output_dtype)
+            return sample.to(output_dtype)
+        finally:
+            if use_domain_parallel:
+                set_runtime_params(None, None, None, None)
 
     def _prepare_tiles(
         self,

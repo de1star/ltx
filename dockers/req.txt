@@ -1,0 +1,11 @@
+omegaconf
+loguru
+redis-py-cluster
+easydict
+oss2
+boto3
+fastapi
+httpx
+prometheus_client
+uvicorn[standard]
+openimageio

@@ -11,6 +11,12 @@ from ltx_core.model.transformer.rope import (
     generate_freq_grid_pytorch,
     precompute_freqs_cis,
 )
+from ltx_core.model.transformer.sequence_parallel import (
+    gather_tensor_sequence,
+    maybe_shard_token_tensor,
+    shard_rope,
+    shard_tensor_sequence,
+)
 
 
 @dataclass(frozen=True)
@@ -82,6 +88,50 @@ class BlockPerturbationsProcessor:
             cross_attn_perturbation_mask=cross_mask,
             cross_attn_skip_all=all_cross,
         )
+
+
+def shard_transformer_args(args: TransformerArgs | None) -> TransformerArgs | None:
+    """Shard transformer arguments along the token dimension.
+
+    Args:
+        args: Full ``TransformerArgs`` for one modality, or ``None`` when that
+            modality is absent.
+
+    Returns:
+        ``TransformerArgs`` with token-wise tensors sharded for the current
+        sequence parallel rank; returns ``None`` when ``args`` is ``None``.
+        In single-card mode, fields are returned unchanged.
+    """
+
+    if args is None:
+        return None
+
+    sequence_length = args.x.shape[1]
+    return replace(
+        args,
+        x=shard_tensor_sequence(args.x, sequence_dim=1, length=sequence_length),
+        timesteps=maybe_shard_token_tensor(args.timesteps, sequence_length=sequence_length),
+        positional_embeddings=shard_rope(args.positional_embeddings, sequence_length=sequence_length),
+        cross_positional_embeddings=shard_rope(args.cross_positional_embeddings, sequence_length=sequence_length),
+    )
+
+
+def gather_transformer_args(args: TransformerArgs | None) -> TransformerArgs | None:
+    """Gather sharded transformer arguments back to full token sequence.
+
+    Args:
+        args: Local-shard ``TransformerArgs`` for one modality, or ``None``.
+
+    Returns:
+        ``TransformerArgs`` with ``x`` gathered across sequence parallel ranks;
+        returns ``None`` when ``args`` is ``None``. In single-card mode, fields
+        are returned unchanged.
+    """
+
+    if args is None:
+        return None
+
+    return replace(args, x=gather_tensor_sequence(args.x, sequence_dim=1))
 
 
 class TransformerArgsPreprocessor:
